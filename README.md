@@ -11,6 +11,14 @@
 - 백엔드: **Supabase** (Postgres + RLS + RPC + Realtime). 연결이 없거나 실패하면 브라우저 `localStorage` 로컬 데모로 자동 폴백합니다.
 - 공개 앱에는 **publishable(anon) 키만** 사용합니다. `service_role`/secret 키는 저장소에 없습니다.
 
+## 데모 영상
+
+[![라운드 (ROUND) 데모 미리보기](demo/preview.png)](demo/round-demo.mp4)
+
+- 영상 파일: [`demo/round-demo.mp4`](./demo/round-demo.mp4) (1280×720, H.264, 21초, 약 2.3MB)
+- GitHub에서 바로 보기: https://github.com/hyeok9865/ai-startup/blob/main/demo/round-demo.mp4
+- 실제 배포된 앱 화면으로 4개 탭(신청·로테이션/메모·선택/매칭·배치표/호스트)을 순서대로 담았습니다.
+
 ## Supabase 연동
 
 - 프로젝트: `round-dating` (`https://vovajxknvomtdkcjqlnp.supabase.co`, 리전 Northeast Asia (Seoul))
@@ -78,5 +86,8 @@ python3 -m http.server 8000
 ├── config.js         # Supabase URL + publishable(anon) 키
 ├── db/
 │   └── schema.sql    # 테이블·RLS·RPC·Realtime·시드
+├── demo/
+│   ├── round-demo.mp4   # 실제 배포 화면으로 만든 21초 워크스루 영상
+│   └── preview.png      # 영상 미리보기
 └── README.md
 ```
