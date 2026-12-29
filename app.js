@@ -225,7 +225,8 @@
       moreTab: 'schedule',
       guideCardIdx: 0,
       hostMatchingPublished: true,
-      dynamicRecommendationOn: true
+      dynamicRecommendationOn: true,
+      cloudMatches: null
     };
   }
 
@@ -233,6 +234,235 @@
   let timerInterval = null;
   let modalCallback = null;
   let toastTimeout = null;
+
+  // ------------------------------------------------------------------
+  // Supabase 실시간 동기화 레이어
+  //  - 행사 세션(라운드·타이머·결과 공개)은 Realtime으로 구독한다.
+  //  - 네트워크가 없거나 연결 설정이 비어 있으면 기존 localStorage 데모로 자동 폴백.
+  // ------------------------------------------------------------------
+  const cloud = {
+    client: null,
+    ready: false,
+    channel: null,
+    slug: 'seongsu-sat',
+    noteTimers: {}
+  };
+
+  function getClientKey() {
+    return (state.currentUser && state.currentUser.id) || 'M-03';
+  }
+
+  function currentSlug() {
+    return state.selectedEventId || 'seongsu-sat';
+  }
+
+  async function cloudRpc(fnName, params) {
+    if (!cloud.ready || !cloud.client) return { ok: false, skipped: true };
+    try {
+      const { data, error } = await cloud.client.rpc(fnName, params);
+      if (error) { console.warn('[ROUND] rpc ' + fnName + ' failed:', error.message); return { ok: false, error: error.message }; }
+      return { ok: true, data };
+    } catch (e) {
+      console.warn('[ROUND] rpc ' + fnName + ' error:', e);
+      return { ok: false, error: String(e) };
+    }
+  }
+
+  function remainingFromRow(row) {
+    let rem = Number(row.timer_remaining_sec ?? state.timer.durationSec);
+    if (row.timer_running && row.timer_started_at) {
+      const elapsed = Math.floor((Date.now() - new Date(row.timer_started_at).getTime()) / 1000);
+      rem = rem - elapsed;
+    }
+    return Math.max(0, Number.isFinite(rem) ? rem : 0);
+  }
+
+  function applySessionRow(row, opts) {
+    if (!row) return;
+    const silent = opts && opts.silent;
+    state.currentRound = Math.max(1, Number(row.current_round) || 1);
+    state.timer.durationSec = Number(row.timer_duration_sec) || state.timer.durationSec;
+    state.timer.remainingSec = remainingFromRow(row);
+    state.hostMatchingPublished = !!row.matching_published;
+
+    if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+    state.timer.running = false;
+    if (row.timer_running && state.timer.remainingSec > 0) startTimer();
+
+    saveState();
+    if (!silent) render();
+
+    if (state.hostMatchingPublished && state.selection.submitted && !Array.isArray(state.cloudMatches)) {
+      cloudRefreshMatches();
+    }
+  }
+
+  async function cloudLoadSession() {
+    if (!cloud.ready) return;
+    try {
+      const { data, error } = await cloud.client
+        .from('round_sessions')
+        .select('*')
+        .eq('slug', cloud.slug)
+        .maybeSingle();
+      if (error) { console.warn('[ROUND] session load failed:', error.message); return; }
+      if (data) applySessionRow(data);
+    } catch (e) { console.warn('[ROUND] session load error:', e); }
+  }
+
+  function subscribeSessionRealtime() {
+    if (!cloud.ready || cloud.channel) return;
+    try {
+      cloud.channel = cloud.client
+        .channel('round-session-' + cloud.slug)
+        .on('postgres_changes', {
+          event: 'UPDATE', schema: 'public', table: 'round_sessions', filter: 'slug=eq.' + cloud.slug
+        }, payload => { if (payload && payload.new) applySessionRow(payload.new); })
+        .subscribe(status => { if (status === 'CHANNEL_ERROR') console.warn('[ROUND] realtime channel error'); });
+    } catch (e) { console.warn('[ROUND] realtime subscribe error:', e); }
+  }
+
+  function cloudPushSession() {
+    if (!cloud.ready) return;
+    cloudRpc('host_update_session', {
+      p_slug: cloud.slug,
+      p_current_round: state.currentRound,
+      p_timer_duration_sec: state.timer.durationSec,
+      p_timer_remaining_sec: state.timer.remainingSec,
+      p_timer_running: !!state.timer.running,
+      p_matching_published: !!state.hostMatchingPublished
+    });
+  }
+
+  function cloudSaveNote(targetKey) {
+    if (!cloud.ready) return;
+    clearTimeout(cloud.noteTimers[targetKey]);
+    cloud.noteTimers[targetKey] = setTimeout(() => {
+      const n = state.notes[targetKey] || { rating: 0, tags: [], clue: '', memo: '' };
+      cloudRpc('save_round_note', {
+        p_session_id: cloud.slug,
+        p_author_key: getClientKey(),
+        p_target_key: targetKey,
+        p_rating: n.rating || 0,
+        p_tags: n.tags || [],
+        p_clue: n.clue || '',
+        p_memo: n.memo || ''
+      });
+    }, 450);
+  }
+
+  async function cloudLoadMyNotes() {
+    if (!cloud.ready) return;
+    const res = await cloudRpc('get_my_round_notes', { p_session_id: cloud.slug, p_author_key: getClientKey() });
+    if (!res.ok || !Array.isArray(res.data) || res.data.length === 0) return;
+    res.data.forEach(row => {
+      state.notes[row.target_key] = {
+        rating: row.rating || 0,
+        tags: row.tags || [],
+        clue: row.clue || '',
+        memo: row.memo || ''
+      };
+    });
+    saveState(); render();
+  }
+
+  function cloudSubmitApplication() {
+    if (!cloud.ready) return;
+    const u = state.currentUser;
+    cloudRpc('submit_round_application', {
+      p_session_id: cloud.slug,
+      p_client_key: getClientKey(),
+      p_payload: {
+        code: u.code, name: u.name, gender: u.gender, birth_year: u.birthYear,
+        job: u.job, area: u.area, mbti: u.mbti, height: u.height,
+        interests: u.interests || [], intro: u.intro, first_question: u.firstQuestion,
+        rsvp: u.rsvp || '미응답',
+        auth_identity: !!(u.auth && u.auth.identity),
+        auth_job_method: (u.auth && u.auth.jobMethod) || 'none',
+        auth_job_verified: !!(u.auth && u.auth.jobVerified),
+        single_confirmed: !!(u.auth && u.auth.singleConfirmed),
+        avoid_enabled: !!(u.avoidance && u.avoidance.enabled),
+        avoid_companies: (u.avoidance && u.avoidance.companies) || [],
+        contact: u.phone || null,
+        safe_channel: u.safeChannel || null,
+        status: '승인'
+      }
+    });
+  }
+
+  function cloudUpdateRsvp(status) {
+    if (!cloud.ready) return;
+    cloudRpc('update_round_rsvp', { p_session_id: cloud.slug, p_client_key: getClientKey(), p_rsvp: status });
+  }
+
+  function cloudSaveSafetyReport(report) {
+    if (!cloud.ready || !cloud.client) return;
+    cloud.client.from('round_safety_reports').insert({
+      session_id: cloud.slug,
+      reporter_key: getClientKey(),
+      target_code: report.partnerCode,
+      target_name: report.partnerName,
+      reason: report.reason,
+      detail: report.detail
+    }).then(({ error }) => { if (error) console.warn('[ROUND] safety report insert:', error.message); });
+  }
+
+  async function cloudSubmitSelections() {
+    if (!cloud.ready) return;
+    const picks = (state.selection.picks || []).map(pid => {
+      const p = state.participants.find(x => x.id === pid) || { id: pid, code: '', name: '' };
+      return { target_key: p.id, target_code: p.code, target_name: p.name };
+    }).filter(p => p.target_key);
+    if (picks.length === 0) return;
+    const u = state.currentUser;
+    const res = await cloudRpc('submit_round_selections', {
+      p_session_id: cloud.slug,
+      p_picker_key: getClientKey(),
+      p_picks: picks,
+      p_exchange_mode: state.selection.exchangeMode || 'safe',
+      p_message: state.selection.message || '',
+      p_contact: u.phone || null,
+      p_safe_channel: u.safeChannel || null,
+      p_picker_code: u.code || null,
+      p_picker_name: u.name || null
+    });
+    if (res.ok) await cloudRefreshMatches();
+  }
+
+  async function cloudRefreshMatches() {
+    if (!cloud.ready) return;
+    const res = await cloudRpc('get_my_mutual_matches', { p_session_id: cloud.slug, p_user_key: getClientKey() });
+    if (!res.ok) return;
+    const rows = Array.isArray(res.data) ? res.data : [];
+    state.cloudMatches = rows.map(r => ({
+      targetKey: r.target_key, targetCode: r.target_code, targetName: r.target_name,
+      myRank: r.my_rank, theirRank: r.their_rank, exchangeMode: r.exchange_mode,
+      contact: r.contact, safeChannel: r.safe_channel, message: r.their_message || ''
+    }));
+    saveState(); render();
+  }
+
+  function cloudInit() {
+    try {
+      const cfg = window.ROUND_SUPABASE || {};
+      if (!cfg.url || !cfg.anonKey || !window.supabase || !window.supabase.createClient) {
+        console.warn('[ROUND] Supabase CDN/config missing — 로컬 데모로 동작합니다.');
+        return;
+      }
+      cloud.client = window.supabase.createClient(cfg.url, cfg.anonKey, {
+        auth: { persistSession: false, autoRefreshToken: false }
+      });
+      cloud.ready = true;
+      cloud.slug = currentSlug();
+      cloudLoadSession();
+      subscribeSessionRealtime();
+      cloudLoadMyNotes();
+      if (Array.isArray(state.cloudMatches) && state.selection.submitted) cloudRefreshMatches();
+    } catch (e) {
+      console.warn('[ROUND] Supabase init skipped:', e);
+      cloud.ready = false;
+    }
+  }
 
   function loadState() {
     try {
@@ -346,10 +576,24 @@
   }
 
   function computeMatchingResults() {
-    const myMatches = (state.selection.picks || []).map((pid, idx) => {
-      const p = state.participants.find(x => x.id === pid);
-      return p ? { partner: p, myRank: idx + 1, theirRank: p.likesMeRank || 0, matched: p.likesMeRank > 0 } : null;
-    }).filter(Boolean);
+    let myMatches;
+    if (Array.isArray(state.cloudMatches)) {
+      // Supabase RPC(get_my_mutual_matches) 결과 — 서로 선택한 상대만 내려온다.
+      myMatches = state.cloudMatches.map(cm => ({
+        partner: state.participants.find(x => x.id === cm.targetKey) || {
+          id: cm.targetKey, code: cm.targetCode || '', name: cm.targetName || '', birthYear: 1995,
+          job: '', interests: [], mutualNote: cm.message || '', contact: cm.contact, safeChannel: cm.safeChannel
+        },
+        myRank: cm.myRank, theirRank: cm.theirRank, matched: true,
+        shareVia: cm.exchangeMode === 'direct' ? 'direct' : 'safe',
+        contact: cm.contact, safeChannel: cm.safeChannel, message: cm.message || ''
+      }));
+    } else {
+      myMatches = (state.selection.picks || []).map((pid, idx) => {
+        const p = state.participants.find(x => x.id === pid);
+        return p ? { partner: p, myRank: idx + 1, theirRank: p.likesMeRank || 0, matched: p.likesMeRank > 0 } : null;
+      }).filter(Boolean);
+    }
 
     const allPairs = [];
     myMatches.forEach(m => {
@@ -1014,15 +1258,17 @@
                   </div>
                   <div class="grid-2">
                     ${matched.map(m => {
-                      const info = isSafeMode ? m.partner.safeChannel : m.partner.contact;
+                      const shareVia = m.shareVia || (isSafeMode ? 'safe' : 'direct');
+                      const info = (shareVia === 'direct' ? (m.contact || m.partner.contact) : (m.safeChannel || m.partner.safeChannel)) || '';
+                      const note = m.message || m.partner.mutualNote || '';
                       return `
                         <div class="card stack-sm" style="padding:16px;">
                           <div class="row-between">
                             <div><strong>${esc(m.partner.code)} ${esc(m.partner.name)}</strong> <span class="muted">${calcAge(m.partner.birthYear)}세 · ${esc(m.partner.job)}</span><div class="muted">내 선택 ${m.myRank}순위 ↔ 상대 선택 ${m.theirRank}순위</div></div>
                             <span class="badge success">MATCH</span>
                           </div>
-                          <div class="subcard text-sm">"${esc(m.partner.mutualNote)}"</div>
-                          <div class="muted">${isSafeMode ? '안심 오픈채팅 (번호 노출 없음)' : '휴대폰 연락처'} · 무단 공유 금지</div>
+                          <div class="subcard text-sm">"${esc(note)}"</div>
+                          <div class="muted">${shareVia === 'direct' ? '휴대폰 연락처' : '안심 오픈채팅 (번호 노출 없음)'} · 무단 공유 금지</div>
                           <div class="row-between divider-top">
                             <span class="mono" style="font-size:12px;">${esc(info)}</span>
                             <button type="button" data-copy="${esc(info)}" class="btn btn-primary btn-sm">복사</button>
@@ -1149,8 +1395,8 @@
       sub = `
         <div class="stack">
           <div class="security-banner">
-            <span><strong>실시간 동기화 모드 안내:</strong> 현재는 브라우저 로컬 데모입니다. 실제 운영 시 WebSocket/Supabase를 연결하면 타이머와 최종 선택이 전 참가자에게 실시간 동기화됩니다.</span>
-            <span class="badge subtle">LOCAL DEMO</span>
+            <span><strong>실시간 동기화 모드 안내:</strong> ${cloud.ready ? 'Supabase Realtime에 연결되어 라운드·타이머·결과 공개 상태가 모든 참가자에게 실시간으로 동기화됩니다. 연결이 끊기면 브라우저 로컬 데모로 자동 전환됩니다.' : '현재는 브라우저 로컬 데모 모드입니다. Supabase에 연결되면 타이머와 최종 선택이 전 참가자에게 실시간 동기화됩니다.'}</span>
+            <span class="badge ${cloud.ready ? 'success' : 'subtle'}">${cloud.ready ? 'SUPABASE REALTIME' : 'LOCAL DEMO'}</span>
           </div>
 
           <div class="grid-4">
@@ -1314,7 +1560,7 @@
       state.currentUser.rsvp = status;
       const meApp = state.applications.find(a => a.id === 'APP-ME');
       if (meApp) meApp.rsvp = status;
-      saveState(); render();
+      saveState(); cloudUpdateRsvp(status); render();
       showToast(status === '확정' ? '당일 참석이 확정되었습니다!' : '불참 의사가 전달되었습니다.');
     }));
 
@@ -1347,7 +1593,7 @@
         status: '승인', appliedAt: new Date().toISOString().slice(0, 16).replace('T', ' ')
       };
       if (existing) Object.assign(existing, entry); else state.applications.unshift(entry);
-      state.applyStep = 'ticket'; saveState(); showToast('참가 신청이 저장되었습니다!'); render();
+      state.applyStep = 'ticket'; saveState(); cloudSubmitApplication(); showToast('참가 신청이 저장되었습니다!'); render();
     });
 
     on('btn-view-ticket', 'click', () => { state.applyStep = 'ticket'; saveState(); render(); });
@@ -1356,15 +1602,15 @@
 
     // Rotation & Memo
     on('toggle-dynamic-rec', 'change', e => { state.dynamicRecommendationOn = e.target.checked; saveState(); render(); });
-    on('btn-timer-toggle', 'click', () => { if (state.timer.running) stopTimer(); else { if (state.timer.remainingSec <= 0) state.timer.remainingSec = state.timer.durationSec; startTimer(); } render(); });
-    on('btn-timer-reset', 'click', () => { stopTimer(); state.timer.remainingSec = state.timer.durationSec; saveState(); render(); });
-    on('timer-preset', 'change', e => { stopTimer(); state.timer.durationSec = Number(e.target.value); state.timer.remainingSec = Number(e.target.value); saveState(); render(); });
+    on('btn-timer-toggle', 'click', () => { if (state.timer.running) stopTimer(); else { if (state.timer.remainingSec <= 0) state.timer.remainingSec = state.timer.durationSec; startTimer(); } cloudPushSession(); render(); });
+    on('btn-timer-reset', 'click', () => { stopTimer(); state.timer.remainingSec = state.timer.durationSec; saveState(); cloudPushSession(); render(); });
+    on('timer-preset', 'change', e => { stopTimer(); state.timer.durationSec = Number(e.target.value); state.timer.remainingSec = Number(e.target.value); saveState(); cloudPushSession(); render(); });
     on('btn-toggle-sound', 'click', () => { state.timer.soundOn = !state.timer.soundOn; saveState(); render(); });
     on('btn-next-icebreaker', 'click', () => { state.icebreakerIdx = (state.icebreakerIdx + 1) % ICEBREAKERS.length; saveState(); render(); });
 
     document.querySelectorAll('[data-rotate-view]').forEach(el => el.addEventListener('click', () => { state.rotateView = el.dataset.rotateView; saveState(); render(); }));
-    document.querySelectorAll('[data-round-jump]').forEach(el => el.addEventListener('click', () => { state.currentRound = Number(el.dataset.roundJump); saveState(); render(); }));
-    document.querySelectorAll('[data-open-round]').forEach(el => el.addEventListener('click', () => { state.currentRound = Number(el.dataset.openRound); state.rotateView = 'focus'; saveState(); render(); }));
+    document.querySelectorAll('[data-round-jump]').forEach(el => el.addEventListener('click', () => { state.currentRound = Number(el.dataset.roundJump); saveState(); cloudPushSession(); render(); }));
+    document.querySelectorAll('[data-open-round]').forEach(el => el.addEventListener('click', () => { state.currentRound = Number(el.dataset.openRound); state.rotateView = 'focus'; saveState(); cloudPushSession(); render(); }));
 
     const p = getPartner();
     on('btn-report-partner', 'click', () => {
@@ -1383,25 +1629,26 @@
       openModal('현장 스태프에 비공개 신고', html, () => {
         const reason = document.getElementById('rep-reason')?.value || '기타 불편사항';
         const detail = (document.getElementById('rep-detail')?.value || '').trim();
-        state.safetyReports.unshift({
+        const rep = {
           id: `REP-${Date.now()}`, partnerCode: p.code, partnerName: p.name,
           reason, detail, createdAt: new Date().toISOString().slice(11, 16)
-        });
-        saveState(); showToast('스태프 콘솔에 비공개로 접수되었습니다.');
+        };
+        state.safetyReports.unshift(rep);
+        saveState(); cloudSaveSafetyReport(rep); showToast('스태프 콘솔에 비공개로 접수되었습니다.');
       }, '신고 접수');
     });
 
     document.querySelectorAll('[data-set-rating]').forEach(el => el.addEventListener('click', () => {
-      const val = Number(el.dataset.setRating); const n = getNote(p.id); n.rating = n.rating === val ? 0 : val; saveState(); render();
+      const val = Number(el.dataset.setRating); const n = getNote(p.id); n.rating = n.rating === val ? 0 : val; saveState(); cloudSaveNote(p.id); render();
     }));
     document.querySelectorAll('[data-toggle-tag]').forEach(el => el.addEventListener('click', () => {
-      const t = el.dataset.toggleTag; const n = getNote(p.id); const i = n.tags.indexOf(t); if (i >= 0) n.tags.splice(i, 1); else n.tags.push(t); saveState(); render();
+      const t = el.dataset.toggleTag; const n = getNote(p.id); const i = n.tags.indexOf(t); if (i >= 0) n.tags.splice(i, 1); else n.tags.push(t); saveState(); cloudSaveNote(p.id); render();
     }));
-    on('memo-clue', 'input', e => { getNote(p.id).clue = e.target.value; saveState(); const st = document.getElementById('memo-save-status'); if (st) st.textContent = '방금 저장됨'; });
-    on('btn-fill-clue', 'click', () => { getNote(p.id).clue = p.appearanceHint; saveState(); render(); });
-    on('memo-text', 'input', e => { getNote(p.id).memo = e.target.value; saveState(); const st = document.getElementById('memo-save-status'); if (st) st.textContent = '방금 저장됨'; });
-    on('btn-prev-round-bottom', 'click', () => { if (state.currentRound > 1) { state.currentRound--; saveState(); render(); } });
-    on('btn-next-round-bottom', 'click', () => { if (state.currentRound < state.participants.length) { state.currentRound++; saveState(); render(); } });
+    on('memo-clue', 'input', e => { getNote(p.id).clue = e.target.value; saveState(); cloudSaveNote(p.id); const st = document.getElementById('memo-save-status'); if (st) st.textContent = '방금 저장됨'; });
+    on('btn-fill-clue', 'click', () => { getNote(p.id).clue = p.appearanceHint; saveState(); cloudSaveNote(p.id); render(); });
+    on('memo-text', 'input', e => { getNote(p.id).memo = e.target.value; saveState(); cloudSaveNote(p.id); const st = document.getElementById('memo-save-status'); if (st) st.textContent = '방금 저장됨'; });
+    on('btn-prev-round-bottom', 'click', () => { if (state.currentRound > 1) { state.currentRound--; saveState(); cloudPushSession(); render(); } });
+    on('btn-next-round-bottom', 'click', () => { if (state.currentRound < state.participants.length) { state.currentRound++; saveState(); cloudPushSession(); render(); } });
     on('btn-go-match', 'click', () => { state.activeTab = 'match'; saveState(); render(); });
 
     document.querySelectorAll('[data-list-filter]').forEach(el => el.addEventListener('click', () => { state.listFilter = el.dataset.listFilter; saveState(); render(); }));
@@ -1426,11 +1673,11 @@
       if (picks.length === 0) return showToast('최소 1명 이상 선택해 주세요.');
       const modeLabel = state.selection.exchangeMode === 'direct' ? '휴대폰 번호 직접 공개' : '안심 오픈채팅 링크';
       const html = `<ul style="padding-left:18px;margin:0 0 8px;">${picks.map((id, i) => { const x = state.participants.find(t => t.id === id); return `<li><strong>${i + 1}순위:</strong> ${esc(x?.code)} ${esc(x?.name)}</li>`; }).join('')}</ul><div style="font-size:12px;">교환 방식: <strong>${modeLabel}</strong></div>`;
-      openModal('최종 선택을 제출할까요?', html, () => { state.selection.submitted = true; state.selection.revealed = false; saveState(); showToast('최종 선택이 제출되었습니다!'); render(); }, '최종 제출');
+      openModal('최종 선택을 제출할까요?', html, () => { state.selection.submitted = true; state.selection.revealed = false; state.cloudMatches = null; saveState(); showToast('최종 선택이 제출되었습니다!'); cloudSubmitSelections(); render(); }, '최종 제출');
     });
-    on('btn-unlock-selection', 'click', () => { state.selection.submitted = false; state.selection.revealed = false; saveState(); render(); });
-    on('btn-reveal-hero', 'click', () => { state.selection.revealed = true; saveState(); render(); });
-    on('btn-toggle-reveal', 'click', () => { state.selection.revealed = !state.selection.revealed; saveState(); render(); });
+    on('btn-unlock-selection', 'click', () => { state.selection.submitted = false; state.selection.revealed = false; state.cloudMatches = null; saveState(); render(); });
+    on('btn-reveal-hero', 'click', () => { state.selection.revealed = true; saveState(); if (cloud.ready) cloudRefreshMatches(); render(); });
+    on('btn-toggle-reveal', 'click', () => { state.selection.revealed = !state.selection.revealed; saveState(); if (state.selection.revealed && cloud.ready) cloudRefreshMatches(); render(); });
     on('btn-notify-next', 'click', () => showToast('다음 회차 오픈 시 우선 알림을 보내드릴게요!'));
     document.querySelectorAll('[data-copy]').forEach(el => el.addEventListener('click', () => {
       const txt = el.dataset.copy;
@@ -1443,11 +1690,15 @@
     on('btn-guide-prev', 'click', () => { state.guideCardIdx = (state.guideCardIdx - 1 + ICEBREAKERS.length) % ICEBREAKERS.length; saveState(); render(); });
     on('btn-guide-next', 'click', () => { state.guideCardIdx = (state.guideCardIdx + 1) % ICEBREAKERS.length; saveState(); render(); });
     on('btn-guide-random', 'click', () => { state.guideCardIdx = Math.floor(Math.random() * ICEBREAKERS.length); saveState(); render(); });
-    on('btn-toggle-publish', 'click', () => { state.hostMatchingPublished = !state.hostMatchingPublished; saveState(); render(); });
+    on('btn-toggle-publish', 'click', () => { state.hostMatchingPublished = !state.hostMatchingPublished; saveState(); cloudPushSession(); render(); });
     document.querySelectorAll('[data-app-status]').forEach(el => el.addEventListener('click', () => {
       const [id, st] = el.dataset.appStatus.split(':');
       const target = state.applications.find(a => a.id === id);
-      if (target) { target.status = st; saveState(); showToast(`${target.name}님 상태가 '${st}'으로 변경되었습니다.`); render(); }
+      if (target) {
+        target.status = st; saveState();
+        if (cloud.ready) cloudRpc('host_set_application_status', { p_session_id: cloud.slug, p_client_key: id === 'APP-ME' ? getClientKey() : id, p_status: st });
+        showToast(`${target.name}님 상태가 '${st}'으로 변경되었습니다.`); render();
+      }
     }));
     document.querySelectorAll('[data-sim-rank]').forEach(el => el.addEventListener('change', e => {
       const target = state.participants.find(x => x.id === el.dataset.simRank);
@@ -1484,4 +1735,5 @@
   document.getElementById('modal-confirm').addEventListener('click', () => { const cb = modalCallback; closeModal(); if (cb) cb(); });
 
   render();
+  cloudInit();
 })();
